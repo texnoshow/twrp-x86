@@ -1,0 +1,99 @@
+name: Build TWRP 9.0 Bootable ISO (No Auto-Mount)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:20.04
+      options: --user root
+
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update && apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev \
+            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev openjdk-8-jdk python python2 \
+            abootimg cpio gzip xorriso grub-pc-bin grub-efi-ia32-bin grub-efi-amd64-bin mtools wget
+
+      - name: Install repo tool
+        run: |
+          mkdir -p /usr/local/bin
+          curl -s https://googleapis.com > /usr/local/bin/repo
+          chmod a+x /usr/local/bin/repo
+
+      - name: Init and sync minimal TWRP 9.0 manifest
+        run: |
+          mkdir -p /twrp && cd /twrp
+          git config --global user.name "GitHub Builder"
+          git config --global user.email "builder@github.com"
+          repo init --depth=1 -u https://github.com -b twrp-9.0
+          repo sync -c -j$(nproc) --force-sync --no-clone-bundle --no-tags
+
+      - name: Clone device tree and disable auto-mount
+        run: |
+          cd /twrp
+          git clone https://github.com device/emulator/twrpx86
+          
+          # Заменяем vda на sda
+          find device/emulator/twrpx86 -type f -exec sed -i 's/vda/sda/g' {} +
+          
+          # Отключаем автомонтирование всех разделов в fstab
+          for f in $(find device/emulator/twrpx86 -name "*fstab*"); do
+            sed -i 's|^/dev/|#/dev/|g' "$f"
+          done
+          
+          # Добавляем минимальный fstab без автомонтирования (только tmpfs/ramdisk), чтобы TWRP не падал при запуске
+          cat << 'EOF' > device/emulator/twrpx86/twrp.fstab
+          /tmp            tmpfs    tmpfs
+          EOF
+
+      - name: Build TWRP recovery.img
+        run: |
+          cd /twrp
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          source build/envsetup.sh
+          lunch omni_twrpx86-eng
+          mka recoveryimage
+
+      - name: Download Android-x86 9.0 kernel and build Bootable ISO
+        run: |
+          mkdir -p /iso/boot/grub /output
+          
+          # Извлекаем ramdisk из собранного TWRP
+          cp /twrp/out/target/product/twrpx86/recovery.img /output/
+          cd /output
+          abootimg -x recovery.img
+          cp initrd.img /iso/boot/ramdisk.img
+          
+          # Скачиваем официальный образ Android-x86 9.0-r2 и достаем из него ядро (kernel)
+          wget -q https://sourceforge.net -O android-x86.iso
+          xorriso -osirrox on -indev android-x86.iso -extract /kernel /iso/boot/kernel
+          
+          # Создаем конфиг GRUB для загрузки TWRP в RAM без монтирования дисков
+          cat << 'EOF' > /iso/boot/grub/grub.cfg
+          set timeout=3
+          set default=0
+
+          menuentry "TWRP 9.0 Recovery (Live RAM - No Auto-Mount)" {
+              linux /boot/kernel root=/dev/ram0 androidboot.selinux=permissive nomodeset
+              initrd /boot/ramdisk.img
+          }
+          EOF
+          
+          # Собираем гибридный загрузочный ISO (BIOS + UEFI)
+          grub-mkrescue -o /output/twrp-9.0-x86.iso /iso
+
+      - name: Upload Bootable ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: twrp-9.0-bootable-iso
+          path: /output/twrp-9.0-x86.iso
